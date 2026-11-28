@@ -34,16 +34,18 @@
 // ======================================================
 // EV1527 参数与容量
 // ======================================================
-#define MAX_KEYS         20     // 存储码数上限：20 个
-#define DEFAULT_T_US     300
-#define REPEAT_COUNT     12
-#define TX_FRAME_GAP_US  3000
+#define MAX_KEYS          20     // 存储码数上限：20 个
+#define KEY_NAME_LEN      24     // 按键别名缓冲区（含结尾 \0，支持更多中文字符）
+#define DEFAULT_T_US      300
+#define REPEAT_COUNT      12
+#define TX_FRAME_GAP_US   3000
+#define LEARN_TIMEOUT_MS  30000  // 录入模式超时自动退出（30秒）
 
 #define RMT_RESOLUTION_HZ 1000000
 #define RMT_MAX_PULSE_US  20000
-#define RMT_SYMBOL_COUNT  48    // ESP32-C6 单 block 容量限制为 48
+#define RMT_SYMBOL_COUNT  48     // ESP32-C6 单 block 容量限制为 48
 
-#define MIN_DATA_PULSES   40    // 24bit EV1527 (至少 48 个脉冲)
+#define MIN_DATA_PULSES   40     // 24bit EV1527 (至少 48 个脉冲)
 #define T_MIN_US          150
 #define T_MAX_US          600
 
@@ -60,9 +62,9 @@ const char *NVS_NAMESPACE = "ev1527_v2";
 
 struct RemoteKey {
     bool valid;
-    uint32_t code; // 24-bit EV1527 码
-    uint32_t T;    // 脉宽 T (us)
-    char name[16]; // 按键别名
+    uint32_t code;           // 24-bit EV1527 码
+    uint32_t T;              // 脉宽 T (us)
+    char name[KEY_NAME_LEN]; // 按键别名
 };
 
 RemoteKey keys[MAX_KEYS];
@@ -77,9 +79,11 @@ enum WorkMode {
 
 WorkMode currentMode = MODE_TX;
 int learnTarget = -1;
+uint32_t learnStartMs = 0;
 
-// LED 闪烁计时器
+// LED 状态计时器（非阻塞）
 uint32_t lastLedBlinkTime = 0;
+uint32_t ledSuccessUntil = 0;
 bool ledState = false;
 
 // ======================================================
@@ -93,6 +97,7 @@ const char *AP_PASS = "12345678";
 // RMT 变量
 // ======================================================
 rmt_channel_handle_t rxChannel = nullptr;
+bool rmtEnabled = false;
 volatile bool rmtFrameReady = false;
 volatile size_t rmtReceivedSymbols = 0;
 volatile bool rmtReceiving = false;
@@ -117,6 +122,92 @@ void transmitKey(int index);
 void startLearnMode(int targetKey);
 
 // ======================================================
+// 工具函数：边界校验、UTF-8 安全截断与 JSON 转义
+// ======================================================
+bool isValidKeyIndex(int index) {
+    return index >= 0 && index < MAX_KEYS;
+}
+
+void copyNameUtf8Safe(char *dst, size_t dstSize, const String &src) {
+    if (dstSize == 0) return;
+    size_t copyLen = src.length();
+    if (copyLen >= dstSize) {
+        copyLen = dstSize - 1;
+    }
+    memcpy(dst, src.c_str(), copyLen);
+    dst[copyLen] = '\0';
+
+    // 如果截断落在 UTF-8 多字节字符中间，回退到上一个完整字符边界
+    while (copyLen > 0) {
+        uint8_t last = (uint8_t)dst[copyLen - 1];
+        if ((last & 0x80) == 0) {
+            break; // ASCII 字符，完整
+        }
+        // 向前找到首字节
+        size_t i = copyLen;
+        while (i > 0 && ((uint8_t)dst[i - 1] & 0xC0) == 0x80) {
+            i--;
+        }
+        if (i == 0) {
+            copyLen = 0;
+            break;
+        }
+        uint8_t lead = (uint8_t)dst[i - 1];
+        size_t expected = 0;
+        if ((lead & 0xE0) == 0xC0) expected = 2;
+        else if ((lead & 0xF0) == 0xE0) expected = 3;
+        else if ((lead & 0xF8) == 0xF0) expected = 4;
+
+        size_t actual = copyLen - (i - 1);
+        if (expected != 0 && actual == expected) {
+            break; // 该 UTF-8 字符完整
+        }
+        copyLen = i - 1; // 丢弃不完整字符
+    }
+    dst[copyLen] = '\0';
+}
+
+bool parseHexCode24(const String &raw, uint32_t &outCode) {
+    String s = raw;
+    s.trim();
+    if (s.startsWith("0x") || s.startsWith("0X")) {
+        s = s.substring(2);
+    }
+    if (s.length() == 0 || s.length() > 6) return false;
+    for (unsigned int i = 0; i < s.length(); i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    outCode = strtoul(s.c_str(), nullptr, 16) & 0xFFFFFFu;
+    return true;
+}
+
+String jsonEscape(const char *src) {
+    String out;
+    if (!src) return out;
+    for (const char *p = src; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[7];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += (char)c;
+                }
+        }
+    }
+    return out;
+}
+
+// ======================================================
 // NVS 读写
 // ======================================================
 void loadKeys() {
@@ -129,12 +220,12 @@ void loadKeys() {
         snprintf(kName, sizeof(kName), "n%d", i);
 
         keys[i].valid = prefs.getBool(kVal, false);
-        keys[i].code  = prefs.getUInt(kCode, 0);
+        keys[i].code  = prefs.getUInt(kCode, 0) & 0xFFFFFFu;
         keys[i].T     = prefs.getUInt(kT, DEFAULT_T_US);
-        
+
         String n = prefs.getString(kName, "");
         if (n.length() > 0) {
-            strncpy(keys[i].name, n.c_str(), sizeof(keys[i].name) - 1);
+            copyNameUtf8Safe(keys[i].name, sizeof(keys[i].name), n);
         } else {
             snprintf(keys[i].name, sizeof(keys[i].name), "KEY %d", i);
         }
@@ -145,7 +236,7 @@ void loadKeys() {
 }
 
 void saveKeyToNvs(int index) {
-    if (index < 0 || index >= MAX_KEYS) return;
+    if (!isValidKeyIndex(index)) return;
     prefs.begin(NVS_NAMESPACE, false);
 
     char kVal[8], kCode[8], kT[8], kName[8];
@@ -163,7 +254,7 @@ void saveKeyToNvs(int index) {
 }
 
 void deleteKeyFromNvs(int index) {
-    if (index < 0 || index >= MAX_KEYS) return;
+    if (!isValidKeyIndex(index)) return;
     keys[index].valid = false;
     keys[index].code = 0;
     keys[index].T = DEFAULT_T_US;
@@ -194,13 +285,13 @@ const char HTML_INDEX[] PROGMEM = R"rawliteral(
     --text-secondary: #8e8e93;
     --border-color: #e5e5ea;
   }
-  
+
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; background-color: var(--bg-color); color: var(--text-primary); padding: 16px; padding-bottom: 40px; }
 
   .header { text-align: center; margin-bottom: 16px; margin-top: 8px; }
   .header h1 { font-size: 22px; font-weight: 700; color: var(--text-primary); }
-  
+
   .status-bar {
     background: var(--card-bg);
     border-radius: 12px;
@@ -215,7 +306,7 @@ const char HTML_INDEX[] PROGMEM = R"rawliteral(
   .status-text { font-size: 14px; font-weight: 500; color: var(--text-secondary); }
 
   .grid-container { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
-  
+
   .key-card {
     background: var(--card-bg);
     border-radius: 16px;
@@ -235,7 +326,7 @@ const char HTML_INDEX[] PROGMEM = R"rawliteral(
   .status-empty { background: #f2f2f7; color: var(--text-secondary); }
 
   .input-group { margin-bottom: 8px; display: flex; align-items: center; }
-  .input-group label { width: 60px; font-size: 13px; color: var(--text-secondary); }
+  .input-group label { width: 64px; font-size: 13px; color: var(--text-secondary); }
   .input-group input {
     flex: 1;
     border: 1px solid var(--border-color);
@@ -285,6 +376,8 @@ const char HTML_INDEX[] PROGMEM = R"rawliteral(
   <div class="grid-container" id="keyGrid"></div>
 
 <script>
+let wasLearning = false;
+
 function loadKeys() {
   fetch('/api/list').then(res => res.json()).then(data => {
     let grid = document.getElementById('keyGrid');
@@ -303,17 +396,17 @@ function loadKeys() {
 
           <div class="input-group">
             <label>名称</label>
-            <input type="text" id="name_${i}" value="${k.name}" placeholder="如: 客厅灯">
+            <input type="text" id="name_${i}" placeholder="如: 客厅灯">
           </div>
 
           <div class="input-group">
             <label>HEX码</label>
-            <input type="text" id="code_${i}" value="${k.code}" placeholder="如: F91224">
+            <input type="text" id="code_${i}" placeholder="如: F91224">
           </div>
 
           <div class="input-group">
             <label>脉宽(us)</label>
-            <input type="number" id="t_${i}" value="${k.T}">
+            <input type="number" id="t_${i}" min="150" max="600">
           </div>
         </div>
 
@@ -325,36 +418,48 @@ function loadKeys() {
         </div>
       `;
       grid.appendChild(card);
+      document.getElementById(`name_${i}`).value = k.name;
+      document.getElementById(`code_${i}`).value = k.code;
+      document.getElementById(`t_${i}`).value = k.T;
     });
-  });
+  }).catch(() => setStatus('加载配置失败', true));
 }
 
-function setStatus(msg, isWarning = false) { 
+function setStatus(msg, isWarning = false) {
   document.getElementById('status').innerText = msg;
   document.getElementById('statusDot').style.background = isWarning ? 'var(--warning-color)' : 'var(--success-color)';
 }
 
+function postForm(url, params) {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(params).toString()
+  });
+}
+
 function sendKey(i) {
-  fetch(`/api/send?id=${i}`).then(res => res.text()).then(msg => setStatus(msg));
+  postForm('/api/send', { id: i }).then(res => res.text()).then(msg => setStatus(msg));
 }
 
 function learnKey(i) {
-  fetch(`/api/learn?id=${i}`).then(res => res.text()).then(msg => setStatus(msg, true));
+  wasLearning = true;
+  postForm('/api/learn', { id: i }).then(res => res.text()).then(msg => setStatus(msg, true));
 }
 
 function saveKey(i) {
-  let name = encodeURIComponent(document.getElementById(`name_${i}`).value);
+  let name = document.getElementById(`name_${i}`).value;
   let code = document.getElementById(`code_${i}`).value;
   let T = document.getElementById(`t_${i}`).value;
-  fetch(`/api/save?id=${i}&name=${name}&code=${code}&T=${T}`).then(res => res.text()).then(msg => {
+  postForm('/api/save', { id: i, name: name, code: code, T: T }).then(res => res.text()).then(msg => {
     setStatus(msg);
     loadKeys();
   });
 }
 
 function delKey(i) {
-  if(confirm(`确定删除 KEY ${i} 的配置吗?`)) {
-    fetch(`/api/delete?id=${i}`).then(res => res.text()).then(msg => {
+  if (confirm(`确定删除 KEY ${i} 的配置吗?`)) {
+    postForm('/api/delete', { id: i }).then(res => res.text()).then(msg => {
       setStatus(msg);
       loadKeys();
     });
@@ -363,11 +468,16 @@ function delKey(i) {
 
 setInterval(() => {
   fetch('/api/status').then(res => res.text()).then(status => {
-    if(status !== "OK") {
+    if (status !== "OK") {
+      wasLearning = true;
       setStatus(status, true);
+    } else if (wasLearning) {
+      wasLearning = false;
+      setStatus('系统准备就绪');
+      loadKeys();
     }
   });
-}, 2000);
+}, 1500);
 
 loadKeys();
 </script>
@@ -378,6 +488,32 @@ loadKeys();
 // ======================================================
 // Web Server 路由处理
 // ======================================================
+static bool parseValidatedId(int &outId) {
+    if (!server.hasArg("id")) {
+        server.send(400, "text/plain", "缺少参数 id");
+        return false;
+    }
+    String raw = server.arg("id");
+    raw.trim();
+    if (raw.length() == 0) {
+        server.send(400, "text/plain", "无效的 id");
+        return false;
+    }
+    for (unsigned int i = 0; i < raw.length(); i++) {
+        if (!isdigit((unsigned char)raw[i])) {
+            server.send(400, "text/plain", "无效的 id");
+            return false;
+        }
+    }
+    int id = raw.toInt();
+    if (!isValidKeyIndex(id)) {
+        server.send(400, "text/plain", "按键 id 超出范围 (0-19)");
+        return false;
+    }
+    outId = id;
+    return true;
+}
+
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         server.send(200, "text/html", HTML_INDEX);
@@ -387,9 +523,9 @@ void setupWebServer() {
         String json = "[";
         for (int i = 0; i < MAX_KEYS; i++) {
             char codeHex[8];
-            snprintf(codeHex, sizeof(codeHex), "%06X", keys[i].code);
+            snprintf(codeHex, sizeof(codeHex), "%06X", keys[i].code & 0xFFFFFFu);
             json += "{";
-            json += "\"name\":\"" + String(keys[i].name) + "\",";
+            json += "\"name\":\"" + jsonEscape(keys[i].name) + "\",";
             json += "\"code\":\"" + String(codeHex) + "\",";
             json += "\"T\":" + String(keys[i].T) + ",";
             json += "\"valid\":" + String(keys[i].valid ? "true" : "false");
@@ -400,48 +536,58 @@ void setupWebServer() {
         server.send(200, "application/json", json);
     });
 
-    server.on("/api/send", HTTP_GET, []() {
-        if (server.hasArg("id")) {
-            int id = server.arg("id").toInt();
-            transmitKey(id);
-            server.send(200, "text/plain", "发射 KEY " + String(id) + " 完成");
+    server.on("/api/send", HTTP_POST, []() {
+        int id = -1;
+        if (!parseValidatedId(id)) return;
+        if (!keys[id].valid) {
+            server.send(400, "text/plain", "KEY " + String(id) + " 尚未录入");
+            return;
+        }
+        transmitKey(id);
+        server.send(200, "text/plain", "发射 KEY " + String(id) + " 完成");
+    });
+
+    server.on("/api/learn", HTTP_POST, []() {
+        int id = -1;
+        if (!parseValidatedId(id)) return;
+        startLearnMode(id);
+        server.send(200, "text/plain", "进入录入模式 (KEY " + String(id) + ")，请按下遥控器...");
+    });
+
+    server.on("/api/save", HTTP_POST, []() {
+        int id = -1;
+        if (!parseValidatedId(id)) return;
+        if (!server.hasArg("code") || !server.hasArg("T")) {
+            server.send(400, "text/plain", "缺少 code 或 T 参数");
+            return;
+        }
+        uint32_t code = 0;
+        if (!parseHexCode24(server.arg("code"), code)) {
+            server.send(400, "text/plain", "HEX 码格式错误（需 1-6 位十六进制）");
+            return;
+        }
+        uint32_t T = (uint32_t)server.arg("T").toInt();
+        String name = server.arg("name");
+        name.trim();
+
+        keys[id].valid = true;
+        keys[id].code = code;
+        keys[id].T = (T >= T_MIN_US && T <= T_MAX_US) ? T : DEFAULT_T_US;
+        if (name.length() > 0) {
+            copyNameUtf8Safe(keys[id].name, sizeof(keys[id].name), name);
         } else {
-            server.send(400, "text/plain", "缺少参数");
+            snprintf(keys[id].name, sizeof(keys[id].name), "KEY %d", id);
         }
+
+        saveKeyToNvs(id);
+        server.send(200, "text/plain", "KEY " + String(id) + " 保存成功");
     });
 
-    server.on("/api/learn", HTTP_GET, []() {
-        if (server.hasArg("id")) {
-            int id = server.arg("id").toInt();
-            startLearnMode(id);
-            server.send(200, "text/plain", "进入录入模式 (KEY " + String(id) + ")，请按下遥控器...");
-        }
-    });
-
-    server.on("/api/save", HTTP_GET, []() {
-        if (server.hasArg("id") && server.hasArg("code") && server.hasArg("T")) {
-            int id = server.arg("id").toInt();
-            String codeStr = server.arg("code");
-            uint32_t code = strtoul(codeStr.c_str(), NULL, 16);
-            uint32_t T = server.arg("T").toInt();
-            String name = server.arg("name");
-
-            keys[id].valid = true;
-            keys[id].code = code;
-            keys[id].T = (T >= T_MIN_US && T <= T_MAX_US) ? T : DEFAULT_T_US;
-            strncpy(keys[id].name, name.c_str(), sizeof(keys[id].name) - 1);
-
-            saveKeyToNvs(id);
-            server.send(200, "text/plain", "KEY " + String(id) + " 保存成功");
-        }
-    });
-
-    server.on("/api/delete", HTTP_GET, []() {
-        if (server.hasArg("id")) {
-            int id = server.arg("id").toInt();
-            deleteKeyFromNvs(id);
-            server.send(200, "text/plain", "KEY " + String(id) + " 已删除");
-        }
+    server.on("/api/delete", HTTP_POST, []() {
+        int id = -1;
+        if (!parseValidatedId(id)) return;
+        deleteKeyFromNvs(id);
+        server.send(200, "text/plain", "KEY " + String(id) + " 已删除");
     });
 
     server.on("/api/status", HTTP_GET, []() {
@@ -480,11 +626,17 @@ bool setupRMT() {
     callbacks.on_recv_done = onRmtReceive;
     if (rmt_rx_register_event_callbacks(rxChannel, &callbacks, nullptr) != ESP_OK) return false;
 
-    return (rmt_enable(rxChannel) == ESP_OK);
+    if (rmt_enable(rxChannel) != ESP_OK) return false;
+    rmtEnabled = true;
+    return true;
 }
 
 void startRmtReceive() {
     if (rxChannel == nullptr || rmtReceiving) return;
+    if (!rmtEnabled) {
+        if (rmt_enable(rxChannel) != ESP_OK) return;
+        rmtEnabled = true;
+    }
     rmtFrameReady = false;
     rmtReceivedSymbols = 0;
     rmtReceiving = true;
@@ -600,8 +752,7 @@ void handleRmtFrame() {
     if (!rmtFrameReady) return;
     rmtFrameReady = false;
 
-    // 只有在录入模式下才解析
-    if (currentMode != MODE_LEARN) {
+    if (currentMode != MODE_LEARN || !isValidKeyIndex(learnTarget)) {
         return;
     }
 
@@ -621,15 +772,12 @@ void handleRmtFrame() {
         saveKeyToNvs(learnTarget);
 
         Serial.printf("成功录入并保存到 KEY %d!\n", learnTarget);
-        
-        // 关键逻辑：关接收，进入录入成功指示（常亮 1 秒）
-        stopRx();
-        
-        digitalWrite(LED_PIN, HIGH);
-        delay(1000);
-        digitalWrite(LED_PIN, LOW);
 
-        // 切换回默认 TX 模式
+        // 关闭接收，使用非阻塞常亮 1 秒指示成功
+        stopRx();
+        digitalWrite(LED_PIN, HIGH);
+        ledSuccessUntil = millis() + 1000;
+
         currentMode = MODE_TX;
         learnTarget = -1;
         Serial.println("录入完成，自动切回发射模式（已关闭监听）");
@@ -641,7 +789,6 @@ void handleRmtFrame() {
 // ======================================================
 // CC1101 模式控制
 // ======================================================
-// 开启接收（仅录入时调用）
 void enterRx() {
     ELECHOUSE_cc1101.SetRx();
     pinMode(GDO0_PIN, INPUT);
@@ -649,20 +796,37 @@ void enterRx() {
     startRmtReceive();
 }
 
-// 停止接收，设置 CC1101 休眠/空闲
 void stopRx() {
+    if (rxChannel != nullptr && rmtEnabled) {
+        rmt_disable(rxChannel);
+        rmtEnabled = false;
+    }
     rmtReceiving = false;
     rmtFrameReady = false;
     ELECHOUSE_cc1101.setSidle();
 }
 
 void startLearnMode(int targetKey) {
+    if (!isValidKeyIndex(targetKey)) return;
+    stopRx(); // 先清理上一次挂起的接收状态
     currentMode = MODE_LEARN;
     learnTarget = targetKey;
+    learnStartMs = millis();
     lastLedBlinkTime = millis();
     ledState = false;
-    enterRx(); // 只有在此时开启 CC1101 接收
+    ledSuccessUntil = 0;
+    enterRx();
     Serial.printf("进入 KEY %d 录入模式，开启无线监听...\n", targetKey);
+}
+
+void handleLearnTimeout() {
+    if (currentMode == MODE_LEARN && (millis() - learnStartMs >= LEARN_TIMEOUT_MS)) {
+        stopRx();
+        digitalWrite(LED_PIN, LOW);
+        currentMode = MODE_TX;
+        learnTarget = -1;
+        Serial.println("录入超时，已自动退出录入模式并关闭监听");
+    }
 }
 
 void rfHigh() { digitalWrite(GDO0_PIN, HIGH); }
@@ -691,16 +855,19 @@ void sendCode(uint32_t code, uint32_t T) {
 }
 
 void transmitKey(int index) {
-    if (index < 0 || index >= MAX_KEYS || !keys[index].valid) {
+    if (!isValidKeyIndex(index) || !keys[index].valid) {
         Serial.printf("KEY %d 未录入，取消发送\n", index);
         return;
     }
 
     Serial.printf("正在发射 KEY %d: 0x%06X, T=%dus...\n", index, keys[index].code, keys[index].T);
 
+    if (currentMode == MODE_LEARN) {
+        currentMode = MODE_TX;
+        learnTarget = -1;
+    }
     stopRx(); // 发射时确保关闭 RX
 
-    // 点亮 LED 作为发射提示
     digitalWrite(LED_PIN, HIGH);
 
     pinMode(GDO0_PIN, OUTPUT);
@@ -714,12 +881,9 @@ void transmitKey(int index) {
     }
 
     rfLow();
-    delay(300); // 冷却 300ms
+    delay(50);
 
-    // 发射完成，熄灭 LED
     digitalWrite(LED_PIN, LOW);
-
-    // 发射完成后切换回 Idle，保持关闭监听模式
     ELECHOUSE_cc1101.setSidle();
     Serial.println("发射完成！");
 }
@@ -738,7 +902,7 @@ void setupCC1101() {
     ELECHOUSE_cc1101.SpiWriteReg(IOCFG0, 0x0D);
     ELECHOUSE_cc1101.SpiWriteReg(PKTCTRL0, 0x32);
     ELECHOUSE_cc1101.SpiWriteReg(MDMCFG2, 0x30);
-    
+
     ELECHOUSE_cc1101.setSidle();
 }
 
@@ -748,26 +912,22 @@ void setupCC1101() {
 void handleBoot() {
     bool down = (digitalRead(BOOT_PIN) == LOW);
 
-    // 1. 按下瞬间记录开始时间
     if (down && !bootWasDown) {
         bootWasDown = true;
         bootDownStart = millis();
     }
 
-    // 2. 长按检测：长按 2 秒进入 KEY0 录入模式
     if (down && bootWasDown && currentMode != MODE_LEARN) {
         if (millis() - bootDownStart >= BOOT_LONG_PRESS_MS) {
             bootWasDown = false;
-            startLearnMode(0); // 进入 KEY0 录入模式
+            startLearnMode(0);
         }
     }
 
-    // 3. 松开检测
     if (!down && bootWasDown) {
         bootWasDown = false;
         uint32_t pressDuration = millis() - bootDownStart;
 
-        // 关键逻辑：只有在【非录入模式】下才允许 BOOT 短按触发 KEY0 发射
         if (currentMode != MODE_LEARN) {
             if (pressDuration < BOOT_LONG_PRESS_MS && pressDuration > 50) {
                 Serial.println("\n检测到 BOOT 短按！发射 KEY0...");
@@ -779,10 +939,16 @@ void handleBoot() {
     }
 }
 
-// 控制录入模式下的 LED 闪烁
 void handleLedStatus() {
+    if (ledSuccessUntil != 0) {
+        if ((int32_t)(millis() - ledSuccessUntil) >= 0) {
+            ledSuccessUntil = 0;
+            digitalWrite(LED_PIN, LOW);
+        }
+        return;
+    }
+
     if (currentMode == MODE_LEARN) {
-        // 录入模式下每 200ms 翻转一次 LED 实现闪烁
         if (millis() - lastLedBlinkTime >= 200) {
             lastLedBlinkTime = millis();
             ledState = !ledState;
@@ -813,20 +979,21 @@ void setup() {
 
     setupWebServer();
     setupCC1101();
-    
+
     if (!setupRMT()) {
         Serial.println("RMT 初始化失败！");
     }
 
     currentMode = MODE_TX;
-    stopRx(); // 确保默认静默，关闭 RX 监听
+    stopRx();
 
     Serial.println("系统初始化完毕，默认进入发射模式（监听处于关闭状态）");
 }
 
 void loop() {
-    server.handleClient(); // 处理 Web 请求
-    handleBoot();          // 处理 BOOT 按键逻辑
-    handleLedStatus();     // 处理 LED 闪烁状态
-    handleRmtFrame();      // 处理捕获的 RF 信号（仅在 LEARN 模式有效）
+    server.handleClient();
+    handleBoot();
+    handleLearnTimeout();
+    handleLedStatus();
+    handleRmtFrame();
 }

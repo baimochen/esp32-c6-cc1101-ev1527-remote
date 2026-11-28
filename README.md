@@ -126,10 +126,10 @@ https://espressif.github.io/arduino-esp32/package_esp32_index.json
 |------|------|------|------|
 | `/` | GET | - | 控制台 HTML 页面 |
 | `/api/list` | GET | - | 返回全部 KEY 配置（JSON） |
-| `/api/send` | GET | `id` | 发射指定 KEY |
-| `/api/learn` | GET | `id` | 进入指定 KEY 的录入模式 |
-| `/api/save` | GET | `id`、`name`、`code`、`T` | 保存 KEY 配置（code 为 HEX 字符串） |
-| `/api/delete` | GET | `id` | 删除指定 KEY 配置 |
+| `/api/send` | POST | `id` | 发射指定 KEY（需 `0–19` 且已录入） |
+| `/api/learn` | POST | `id` | 进入指定 KEY 的录入模式（30 秒无有效信号自动退出） |
+| `/api/save` | POST | `id`、`name`、`code`、`T` | 保存 KEY 配置（`code` 为 1–6 位 HEX 字符串） |
+| `/api/delete` | POST | `id` | 删除指定 KEY 配置 |
 | `/api/status` | GET | - | 查询系统状态（录入中 / OK） |
 
 **`/api/list` 返回示例：**
